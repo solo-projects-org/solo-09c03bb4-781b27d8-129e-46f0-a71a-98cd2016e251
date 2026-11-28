@@ -1,4 +1,4 @@
-"""业务服务：整批导入、整批勘误、取数统计、样例生成。
+"""业务服务：整批导入、整批勘误、名册换报、取数统计、样例生成。
 
 原子性约定
 ----------
@@ -6,19 +6,36 @@
 * 导入底表：同一事务内 DELETE + 批量 INSERT，任何写入失败整体回滚，旧底表保留；
 * 勘误：先按勘误表中的户号做点查存在性，再在同一事务内逐行 UPDATE；
   任一户号不存在或写入失败 -> 抛异常 -> ROLLBACK，底表与页面结果均不变；
+* 换报名册：同一事务内 DELETE + 批量 INSERT，失败回滚，旧名册保留；
 * 统计结果不落地，每次从事务提交后的底表只读重算，因此“底表不变”时结果必然不变。
 
 勘误写入只按主键更新勘误表内的户号，不读取、不重写未更正户的明细。
+补值依据（分区实报收入中位数）在提交事务内写入 ``imputation_basis``：
+导入时全部重算；勘误只重算受影响区（换区时含迁出、迁入两区）；
+下载只读已提交的依据快照，不现算中位数。
 """
 
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .db import db_conn, resolve_db_path
-from .parsing import HouseholdRecord, parse_household_csv, records_to_csv
+from .imputation import (
+    BasisEntry,
+    ImputationRow,
+    basis_to_csv,
+    build_basis_entry,
+    build_rows,
+    rows_to_csv,
+)
+from .parsing import (
+    HouseholdRecord,
+    parse_household_csv,
+    parse_roster_csv,
+    records_to_csv,
+)
 from .stats import (
     Stats,
     compute_stats,
@@ -37,6 +54,114 @@ class BatchRejected(Exception):
 
 class WriteFailed(Exception):
     """SQLite 写入失败；事务已回滚。"""
+
+
+# ---------------------------------------------------------------------------
+# 估补依据：已在提交事务内按区取实报收入快照。
+# ---------------------------------------------------------------------------
+
+
+def _next_seq(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT value FROM app_state WHERE key = 'data_seq'"
+    ).fetchone()
+    return int(row[0]) + 1 if row else 1
+
+
+def _set_seq(conn: sqlite3.Connection, seq: int) -> None:
+    conn.execute(
+        "INSERT INTO app_state (key, value) VALUES ('data_seq', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(seq),),
+    )
+
+
+def _district_incomes(
+    conn: sqlite3.Connection, districts: Iterable[str]
+) -> dict:
+    """从当前实报底表按区取收入；只查指定区（勘误时只碰受影响区）。"""
+    wanted = {str(d) for d in districts}
+    incomes: dict = {d: [] for d in wanted}
+    if not wanted:
+        return incomes
+    ordered = sorted(wanted)
+    # 大勘误批次可能涉及很多区；分块避免 SQLite 绑定参数上限。
+    chunk_size = 500
+    for start in range(0, len(ordered), chunk_size):
+        chunk = ordered[start : start + chunk_size]
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT district, income FROM households "
+            f"WHERE district IN ({placeholders})",
+            tuple(chunk),
+        ).fetchall()
+        for row in rows:
+            incomes.setdefault(str(row["district"]), []).append(int(row["income"]))
+    return incomes
+
+
+def _write_basis(
+    conn: sqlite3.Connection, districts: Iterable[str], seq: int
+) -> None:
+    """按区重算并写入估补依据；只碰传入的区，其他区快照不受影响。"""
+    districts = sorted({str(d) for d in districts})
+    for district in districts:
+        conn.execute("DELETE FROM imputation_basis WHERE district = ?", (district,))
+    incomes_by_district = _district_incomes(conn, districts)
+    for district in districts:
+        entry = build_basis_entry(district, incomes_by_district[district], seq)
+        if entry is not None:
+            conn.execute(
+                "INSERT INTO imputation_basis "
+                "(district, report_count, median_twice, updated_seq) "
+                "VALUES (?, ?, ?, ?)",
+                (entry.district, entry.report_count, entry.median_twice, entry.updated_seq),
+            )
+
+
+def _reset_basis(conn: sqlite3.Connection, seq: int) -> None:
+    """整表重导后按新底表全量重建估补依据（户号/区可能变化）。"""
+    conn.execute("DELETE FROM imputation_basis")
+    new_districts = [
+        str(r["district"])
+        for r in conn.execute("SELECT DISTINCT district FROM households").fetchall()
+    ]
+    _write_basis(conn, new_districts, seq)
+
+
+def load_basis(
+    conn: sqlite3.Connection, districts: Optional[Iterable[str]] = None
+) -> dict:
+    sql = "SELECT district, report_count, median_twice, updated_seq FROM imputation_basis"
+    params: Tuple = ()
+    if districts is not None:
+        wanted = {str(d) for d in districts}
+        if not wanted:
+            return {}
+        sql += " WHERE district IN (" + ", ".join("?" for _ in wanted) + ")"
+        params = tuple(sorted(wanted))
+    rows = conn.execute(sql, params).fetchall()
+    return {
+        str(r["district"]): BasisEntry(
+            district=str(r["district"]),
+            report_count=int(r["report_count"]),
+            median_twice=int(r["median_twice"]),
+            updated_seq=int(r["updated_seq"]),
+        )
+        for r in rows
+    }
+
+
+def load_roster(conn: sqlite3.Connection) -> List[dict]:
+    rows = conn.execute("SELECT id, district FROM roster ORDER BY id ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def load_households(conn: sqlite3.Connection) -> List[dict]:
+    rows = conn.execute(
+        "SELECT id, district, income FROM households ORDER BY id ASC"
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # 首次进入、库中无样本时，样例按钮使用的内置演示底表。
@@ -82,19 +207,54 @@ def count_households(db_path=None) -> int:
 
 
 def import_csv_bytes(raw, db_path=None) -> int:
-    """解析 + 整批替换底表。返回导入户数。"""
+    """解析 + 整批替换底表。返回导入户数。
+
+    底表与估补依据在同一事务内替换：整表重导后按新底表全量重算依据，
+    名册不随底表重导清空，因此会沿用旧名册按新底表估补。
+    """
     records = parse_household_csv(raw)  # 校验失败直接抛 CsvValidationError
     path = resolve_db_path(db_path)
     try:
         with db_conn(path) as conn:
+            seq = _next_seq(conn)
             conn.execute("DELETE FROM households")
             conn.executemany(
                 "INSERT INTO households (id, district, income) VALUES (?, ?, ?)",
                 [(r.id, r.district, r.income) for r in records],
             )
+            _reset_basis(conn, seq)
+            _set_seq(conn, seq)
     except sqlite3.Error as exc:
         raise WriteFailed(f"写入底表失败，已回滚，原底表与结果不变：{exc}") from exc
     return len(records)
+
+
+def save_roster_bytes(raw, db_path=None) -> int:
+    """解析 + 整批替换缺报名册。返回名册户数。
+
+    名册只存户号与区；校验失败或写入失败时旧名册保留，供数仍用原名册。
+    """
+    records = parse_roster_csv(raw)
+    path = resolve_db_path(db_path)
+    try:
+        with db_conn(path) as conn:
+            conn.execute("DELETE FROM roster")
+            conn.executemany(
+                "INSERT INTO roster (id, district) VALUES (?, ?)",
+                [(r.id, r.district) for r in records],
+            )
+            seq = _next_seq(conn)
+            _set_seq(conn, seq)
+    except sqlite3.Error as exc:
+        raise WriteFailed(f"写入名册失败，已回滚，原名册与供数不变：{exc}") from exc
+    return len(records)
+
+
+def clear_roster(db_path=None) -> None:
+    path = resolve_db_path(db_path)
+    with db_conn(path) as conn:
+        conn.execute("DELETE FROM roster")
+        _set_seq(conn, _next_seq(conn))
 
 
 def apply_errata_bytes(raw, db_path=None) -> ErrataOutcome:
@@ -133,10 +293,13 @@ def apply_errata_records(
                 )
 
             # 2) 全部存在才逐行更新（同一事务；留空字段沿用原值）。
+            affected: Set[str] = set()  # 需要重算估补依据的区
             for r in records:
                 old_district, old_income = existing[r.id]
                 new_district = r.district if r.district is not None else old_district
                 new_income = r.income if r.income is not None else old_income
+                affected.add(str(old_district))
+                affected.add(str(new_district))  # 换区时迁出、迁入两区都重算
                 cur = conn.execute(
                     "UPDATE households SET district = ?, income = ? WHERE id = ?",
                     (new_district, new_income, r.id),
@@ -145,6 +308,11 @@ def apply_errata_records(
                     raise WriteFailed(
                         f"更新户号 {r.id} 时影响行数异常（{cur.rowcount}），整批回滚"
                     )
+
+            # 3) 只重算受影响区；其他区的依据快照保持原版本。
+            seq = _next_seq(conn)
+            _write_basis(conn, affected, seq)
+            _set_seq(conn, seq)
     except BatchRejected:
         raise
     except WriteFailed:
@@ -153,6 +321,113 @@ def apply_errata_records(
         raise WriteFailed(f"写入勘误失败，已回滚，底表与结果不变：{exc}") from exc
 
     return stats_from_db(path)
+
+
+# ---------------------------------------------------------------------------
+# 补值底稿：同一提交状态内取实报、名册与估补依据。
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ImputationWorkbook:
+    rows: List[ImputationRow]
+    basis: List[BasisEntry]
+    roster: List[dict]
+    households: List[dict]
+    seq: int
+
+    @property
+    def roster_count(self) -> int:
+        return len(self.roster)
+
+    @property
+    def households_count(self) -> int:
+        return len(self.households)
+
+    @property
+    def csv_text(self) -> str:
+        return rows_to_csv(self.rows)
+
+    @property
+    def basis_csv_text(self) -> str:
+        return basis_to_csv(self.basis)
+
+    def districts(self) -> List[str]:
+        found: Set[str] = set()
+        for row in self.rows:
+            found.add(row.district)
+        for entry in self.basis:
+            found.add(entry.district)
+        return sorted(found)
+
+
+def build_imputation_workbook(
+    households: Sequence[Mapping],
+    roster: Sequence[Mapping],
+    basis: Mapping[str, BasisEntry],
+    seq: int = 0,
+) -> ImputationWorkbook:
+    within_basis = [basis[d] for d in sorted(basis)]
+    rows = build_rows(households, roster, basis)
+    return ImputationWorkbook(
+        rows=rows,
+        basis=within_basis,
+        roster=[dict(r) for r in roster],
+        households=[dict(h) for h in households],
+        seq=seq,
+    )
+
+
+def load_imputation_workbook(db_path=None, districts: Optional[Iterable[str]] = None):
+    """在一个只读事务里同时读实报、名册与已提交的估补依据。
+
+    三份数据来自同一 SQLite 快照（同一连接、同一读事务），
+    下载时不会从实报明细重新计算中位数。传入 districts 时只输出该区的行。
+    """
+    path = resolve_db_path(db_path)
+    with db_conn(path) as conn:
+        conn.execute("BEGIN")  # 显式读事务，拿到一致的快照
+        households = load_households(conn)
+        roster = load_roster(conn)
+        basis = load_basis(conn)
+        row = conn.execute(
+            "SELECT value FROM app_state WHERE key = 'data_seq'"
+        ).fetchone()
+        seq = int(row[0]) if row else 0
+    workbook = build_imputation_workbook(households, roster, basis, seq)
+    if districts is not None:
+        wanted = sorted({str(d) for d in districts})
+        workbook.rows = [r for r in workbook.rows if r.district in wanted]
+        workbook.basis = [b for b in workbook.basis if b.district in wanted]
+    return workbook
+
+
+def ensure_imputation_ready(db_path=None) -> bool:
+    """已有底表可直接使用：库中已有 households 但依据为空时惰性补建一次。
+
+    仅在启动/首次访问时执行；依据一旦建立就只由导入、勘误在各自事务内更新，
+    不会在下载或页面浏览时从实报明细现算。返回是否执行了补建。
+    """
+    path = resolve_db_path(db_path)
+    with db_conn(path) as conn:
+        has_households = (
+            int(conn.execute("SELECT COUNT(*) FROM households").fetchone()[0]) > 0
+        )
+        has_basis = (
+            int(conn.execute("SELECT COUNT(*) FROM imputation_basis").fetchone()[0]) > 0
+        )
+        if not has_households or has_basis:
+            return False
+        seq = _next_seq(conn)
+        districts = [
+            str(r["district"])
+            for r in conn.execute(
+                "SELECT DISTINCT district FROM households"
+            ).fetchall()
+        ]
+        _write_basis(conn, districts, seq)
+        _set_seq(conn, seq)
+    return True
 
 
 # ---------------------------------------------------------------------------

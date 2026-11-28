@@ -16,6 +16,28 @@ CREATE TABLE IF NOT EXISTS households (
     district TEXT NOT NULL,
     income   INTEGER NOT NULL CHECK (income >= 0 AND income <= 10000000)
 );
+
+-- 缺报名册：只有户号与区，不含收入；整份替换时沿用本表。
+CREATE TABLE IF NOT EXISTS roster (
+    id       TEXT PRIMARY KEY,
+    district TEXT NOT NULL
+);
+
+-- 估补依据：按区保存实报户数与实报收入中位数的“已提交快照”。
+-- median_twice 存 2 × 中位数，便于精确保留 x.5 并在估补时向上取整。
+CREATE TABLE IF NOT EXISTS imputation_basis (
+    district     TEXT PRIMARY KEY,
+    report_count INTEGER NOT NULL,
+    median_twice INTEGER NOT NULL,
+    updated_seq  INTEGER NOT NULL
+);
+
+-- 数据版本：每次成功提交（导入/勘误/换报名册）递增；
+-- 下载在同一读事务内读取 households + roster + imputation_basis。
+CREATE TABLE IF NOT EXISTS app_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 

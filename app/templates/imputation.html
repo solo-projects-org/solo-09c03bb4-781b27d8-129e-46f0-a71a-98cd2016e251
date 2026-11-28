@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>补值底稿 · 实报 / 估补 / 待补采</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <h1>补值底稿</h1>
+    <p class="subtitle">缺报名册与实报底表合并 · 按区中位数估补 · 分清实报 / 估补 / 待补采</p>
+    <nav class="nav">
+      <a href="{{ url_for('main.index') }}">核算结果</a>
+      <a href="{{ url_for('main.imputation_page') }}" class="active">补值底稿</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+
+  {% if error %}
+  <div class="alert alert-error" role="alert" id="error-box">
+    <strong>{{ error }}</strong>
+    {% if issues %}
+    <ul class="issue-list">
+      {% for item in issues[:20] %}<li>{{ item }}</li>{% endfor %}
+      {% if issues|length > 20 %}<li>……共 {{ issues|length }} 条</li>{% endif %}
+    </ul>
+    {% endif %}
+    <p class="unchanged-note">名册、实报底表与已提交的估补依据均保持该批操作前的状态。</p>
+  </div>
+  {% endif %}
+
+  {% if message %}
+  <div class="alert alert-ok" role="status" id="message-box">{{ message }}</div>
+  {% endif %}
+
+  <!-- ===================== 名册上传 ===================== -->
+  <section class="panel" id="roster-panel">
+    <h2><span class="step">1</span>上传 / 换报缺报名册 CSV</h2>
+    <p class="hint">
+      名册两列 <code>户号,区</code>，户号在名册内不得重复。整份替换当前名册；
+      校验失败或写入失败时旧名册原样保留，供数仍用原名册。
+      名册户若已在实报底表中有实报，只按实报的区与收入出一行。
+    </p>
+    <form action="{{ url_for('main.roster_route') }}" method="post"
+          enctype="multipart/form-data" id="roster-form">
+      <label class="file-label" for="roster-file">选择名册 CSV</label>
+      <input type="file" id="roster-file" name="file" accept=".csv,text/csv" required>
+      <span class="filename" data-for="roster-file">未选择文件</span>
+      <button type="submit" class="btn btn-primary" id="roster-submit">换报名册</button>
+      {% if roster_count %}
+      <a class="btn btn-ghost" href="{{ url_for('main.roster_download') }}">下载当前名册 CSV</a>
+      {% endif %}
+    </form>
+    <p class="hint">
+      当前名册 {{ roster_count }} 户；实报底表 {{ households_count }} 户。
+      可先下载 <a href="{{ url_for('main.roster_download') }}">当前名册</a>
+      或 <a href="{{ url_for('main.imputation_download') }}">全部区补值底稿</a>
+      / <a href="{{ url_for('main.imputation_basis_download') }}">估补依据</a>。
+      没有名册可先试
+      <a href="{{ url_for('static', filename='samples/roster-demo.csv') }}">演示名册（5 户）</a>。
+    </p>
+  </section>
+
+  <!-- ===================== 选区与下载 ===================== -->
+  <section class="panel" id="download-panel">
+    <h2><span class="step">2</span>按区查看并下载</h2>
+    <div class="grid-two">
+      <form action="{{ url_for('main.imputation_page') }}" method="get" id="district-form" class="inline-form">
+        <label for="district-select">查看范围</label>
+        <select name="district" id="district-select">
+          <option value="">全部区</option>
+          {% for d in imputation_districts %}
+          <option value="{{ d }}" {% if d == imputation_district %}selected{% endif %}>{{ d }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-primary" id="district-submit">查看看板</button>
+      </form>
+
+      <form action="{{ url_for('main.imputation_download') }}" method="get" id="download-form" class="inline-form">
+        <label for="download-district">下载区</label>
+        <select name="district" id="download-district">
+          <option value="">全部区</option>
+          {% for d in imputation_districts %}
+          <option value="{{ d }}" {% if d == imputation_district %}selected{% endif %}>{{ d }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-warn" id="download-submit">下载该区 CSV</button>
+      </form>
+    </div>
+    <form action="{{ url_for('main.imputation_basis_download') }}" method="get" class="inline-form" style="margin-top:10px">
+      <label for="basis-district">下载估补依据</label>
+      <select name="district" id="basis-district">
+        <option value="">全部区</option>
+        {% for d in imputation_districts %}
+        <option value="{{ d }}" {% if d == imputation_district %}selected{% endif %}>{{ d }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="btn btn-ghost" id="download-basis">下载依据 CSV</button>
+    </form>    <p class="hint">
+      每次下载在同一个只读事务中取齐“实报 + 名册 + 已提交的估补依据”，
+      依据快照在导入/勘误提交时已落库，<strong>下载时不从实报明细现算中位数</strong>。
+      当前依据版本：<code>{{ basis_seq }}</code>。
+    </p>
+  </section>
+
+  <!-- ===================== 汇总 ===================== -->
+  <section class="cards" aria-label="底稿汇总">
+    <article class="card card-status">
+      <h2>底稿行数</h2>
+      <div class="value" id="imputation-total">{{ imputation_counts.total }} 行</div>
+      <p class="hint">{% if imputation_district %}范围：{{ imputation_district }}{% else %}全部区{% endif %}</p>
+    </article>
+    <article class="card card-same">
+      <h2>实报</h2>
+      <div class="value" id="imputation-actual">{{ imputation_counts.actual }} 户</div>
+      <p class="hint">按实报的区与收入出一行</p>
+    </article>
+    <article class="card card-gini">
+      <h2>估补</h2>
+      <div class="value" id="imputation-imputed">{{ imputation_counts.imputed }} 户</div>
+      <p class="hint">同区实报收入中位数，半元向上取整</p>
+    </article>
+    <article class="card card-cross">
+      <h2>待补采</h2>
+      <div class="value" id="imputation-pending">{{ imputation_counts.pending }} 户</div>
+      <p class="hint">同区没有实报户，收入留空</p>
+    </article>
+  </section>
+
+  {% if imputation_district %}
+  <p class="decomp-check" id="selected-district-check">
+    当前看板范围：<strong>{{ imputation_district }}</strong> · 估算依据取该区实报收入中位数；
+    <a href="{{ url_for('main.imputation_page') }}">查看全部区</a>。
+  </p>
+  {% endif %}
+
+  <!-- ===================== 分区汇总 ===================== -->
+  <section class="panel" id="imputation-summary-panel">
+    <h2>分区汇总（实报 / 估补 / 待补采）</h2>
+    {% if imputation_summary %}
+    <div class="table-scroll">
+      <table id="imputation-summary-table">
+        <thead>
+          <tr><th>区</th><th>合计</th><th>实报</th><th>估补</th><th>待补采</th><th>下载</th></tr>
+        </thead>
+        <tbody>
+        {% for s in imputation_summary %}
+          <tr data-district="{{ s.name }}">
+            <td class="district-name">{{ s.name }}</td>
+            <td class="num">{{ s.total }}</td>
+            <td class="num">{{ s.actual_count }}</td>
+            <td class="num">{{ s.imputed_count }}</td>
+            <td class="num">{{ s.pending_count }}</td>
+            <td><a href="{{ url_for('main.imputation_download', district=s.name) }}">下载本区 CSV</a></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="empty" id="imputation-no-data">暂无底稿行：请先上传名册（底表可直接沿用）。</p>
+    {% endif %}
+  </section>
+
+  <!-- ===================== 估补依据 ===================== -->
+  <section class="panel" id="basis-panel">
+    <h2>估补依据快照（已提交）</h2>
+    <p class="hint">按区保存实报户数与实报收入中位数；估补值 = 中位数半元向上取整。零收入照算。</p>
+    {% if imputation_basis %}
+    <div class="table-scroll">
+      <table id="imputation-basis-table">
+        <thead>
+          <tr><th>区</th><th>实报户数</th><th>实报收入中位数</th><th>估补取值</th><th>依据版本</th></tr>
+        </thead>
+        <tbody>
+        {% for b in imputation_basis %}
+          <tr data-district="{{ b.district }}">
+            <td>{{ b.district }}</td>
+            <td class="num">{{ b.report_count }}</td>
+            <td class="num">{{ b.median_label }}</td>
+            <td class="num">{{ b.imputed_income }}</td>
+            <td class="num">{{ b.updated_seq }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="empty">当前没有可用的估补依据（底表为空或尚未导入实报）。</p>
+    {% endif %}
+  </section>
+
+  <!-- ===================== 底稿明细 ===================== -->
+  <section class="panel" id="imputation-rows-panel">
+    <h2>补值底稿明细{% if imputation_district %}（{{ imputation_district }}）{% endif %}</h2>
+    {% if imputation_rows %}
+    <div class="table-scroll">
+      <table id="imputation-table">
+        <thead><tr><th>户号</th><th>区</th><th>年收入（元）</th><th>状态</th></tr></thead>
+        <tbody>
+        {% for row in imputation_rows %}
+          <tr data-id="{{ row.id }}" data-status="{{ row.status }}">
+            <td class="hh-id">{{ row.id }}</td>
+            <td class="district">{{ row.district }}</td>
+            <td class="num income">{{ row.income if row.income is not none else '' }}</td>
+            <td class="status"><span class="status-tag status-{{ row.status|status_key }}">{{ row.status }}</span></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="empty" id="imputation-no-rows">当前范围内没有底稿行。</p>
+    {% endif %}
+    <p class="hint">
+      实报：底表已报户（含不在名册的实报户），只按实报的区与收入出一行；
+      估补：名册缺报户，取同区实报收入中位数，半元向上取整，零收入照算；
+      待补采：名册户所在区没有实报户，收入留空。
+    </p>
+  </section>
+
+  <!-- ===================== 名册明细 ===================== -->
+  <section class="panel" id="roster-list-panel">
+    <h2>当前名册</h2>
+    {% if roster %}
+    <div class="table-scroll">
+      <table id="roster-table">
+        <thead><tr><th>户号</th><th>区</th></tr></thead>
+        <tbody>
+        {% for r in roster[:500] %}
+          <tr data-id="{{ r.id }}"><td class="hh-id">{{ r.id }}</td><td>{{ r.district }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if roster_count > 500 %}<p class="hint">页面仅预览前 500 户，完整名册请下载 CSV。</p>{% endif %}
+    {% else %}
+      <p class="empty">未上传名册。底表实报户仍会出现在补值底稿中。</p>
+    {% endif %}
+  </section>
+
+  <!-- ===================== 口径 ===================== -->
+  <section class="panel" id="imputation-method-panel">
+    <h2>补值口径</h2>
+    <div class="formula">
+      <p>① 名册户已有实报：只按<strong>实报区 + 实报收入</strong>输出一行，标“实报”。</p>
+      <p>② 名册户缺报：取<strong>同区实报收入的中位数</strong>作为估补值；零收入照算；
+         中位数落在半元（x.5）时<strong>向上取整</strong>为 x+1，标“估补”。</p>
+      <p>③ 同区没有实报户：收入留空，标“待补采”（不猜值）。</p>
+      <p>④ 勘误只重算受影响区的依据；住户换区时同时重算<strong>迁出区与迁入区</strong>。</p>
+      <p>⑤ 整表重导后沿用名册，并按新底表全量重算依据。</p>
+      <p>⑥ 下载的文件中，实报、名册与依据来自同一已提交状态；依据为落库快照，
+         不在下载时从实报明细现算。导入/勘误/换报失败时，供数仍用原数据。</p>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer wrap">
+  <span>SQLite 底表 · Flask 服务 · 整批事务，退回/写入失败时名册、底表与结果不变</span>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

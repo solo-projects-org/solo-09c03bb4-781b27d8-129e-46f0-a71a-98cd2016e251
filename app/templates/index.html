@@ -11,6 +11,10 @@
   <div class="wrap">
     <h1>住户收入差距核算台</h1>
     <p class="subtitle">全市等权基尼系数 · 按户对收入绝对差拆分“同区 / 跨区”两项贡献（同一全市分母）</p>
+    <nav class="nav">
+      <a href="{{ url_for('main.index') }}" class="active">核算结果</a>
+      <a href="{{ url_for('main.imputation_page') }}">补值底稿</a>
+    </nav>
   </div>
 </header>
 
@@ -102,6 +106,7 @@
         <button type="submit" class="btn btn-primary" id="import-submit">导入底表</button>
       </form>
       <p class="hint">没有文件可先下载 <a href="{{ url_for('static', filename='samples/demo-base.csv') }}">演示底表（6 户）</a>。</p>
+      <p class="hint">缺报名册与补值底稿在 <a href="{{ url_for('main.imputation_page') }}">补值底稿页</a>操作。</p>
     </article>
 
     <article class="panel" id="errata-panel">

@@ -153,6 +153,28 @@ code { background: #eef2ff; padding: 1px 6px; border-radius: 5px; font-size: 13p
 .empty { font-size: 18px; color: var(--muted); padding: 18px 0; }
 .footer { color: var(--muted); font-size: 12px; padding-bottom: 30px; }
 
+.nav { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+.nav a {
+  color: #dbeafe; text-decoration: none; font-size: 13px;
+  padding: 5px 12px; border: 1px solid rgba(255,255,255,.35); border-radius: 999px;
+}
+.nav a.active { background: #fff; color: var(--brand-dark); border-color: #fff; font-weight: 600; }
+
+.inline-form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.inline-form label { font-size: 13px; font-weight: 600; color: var(--brand-dark); }
+.inline-form select {
+  padding: 9px 12px; border: 1px solid #bfdbfe; border-radius: 9px;
+  font-size: 14px; background: #fff; color: var(--ink); min-width: 160px;
+}
+
+.status-tag {
+  display: inline-block; padding: 2px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.status-actual { background: #ecfdf5; color: #047857; border: 1px solid #6ee7b7; }
+.status-imputed { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+.status-pending { background: #fffbeb; color: #92400e; border: 1px solid #fcd34d; }
+
 @media (max-width: 900px) {
   .cards { grid-template-columns: repeat(2, 1fr); }
   .grid-two { grid-template-columns: 1fr; }

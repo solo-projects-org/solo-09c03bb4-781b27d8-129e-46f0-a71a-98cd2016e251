@@ -40,6 +40,14 @@ class HouseholdRecord:
     income: Optional[int] = None
 
 
+@dataclass(frozen=True)
+class RosterRecord:
+    """缺报名册的一行：只有户号与区，没有收入。"""
+
+    id: str
+    district: str
+
+
 def decode_csv_bytes(raw) -> str:
     if raw is None:
         return ""
@@ -220,7 +228,6 @@ def parse_household_csv(raw, *, partial: bool = False) -> List[HouseholdRecord]:
         # 完全空行跳过（不计为错误）。
         if not row or all(not str(c).strip() for c in row):
             return
-        i_id = mapping["id"]
 
         def cell(key: str) -> str:
             idx = mapping.get(key)
@@ -301,4 +308,141 @@ def records_to_csv(records: List[HouseholdRecord]) -> str:
     writer.writerow(["户号", "区", "年收入"])
     for r in records:
         writer.writerow([r.id, r.district, r.income])
+    return buf.getvalue()
+
+
+def _is_header_cell(cell: str) -> bool:
+    """首行单元格是否像一个列名（命中任一已知别名即视为表头行）。"""
+    name = _norm_header(cell)
+    if not name:
+        return False
+    return (
+        name in _ID_ALIASES
+        or name in _DISTRICT_ALIASES
+        or name in _INCOME_ALIASES
+    )
+
+
+def _looks_like_header_row(row: List[str]) -> bool:
+    return any(_is_header_cell(c) for c in row)
+
+
+def parse_roster_csv(raw) -> List[RosterRecord]:
+    """解析缺报名册 CSV（户号、区；户号表内不得重复）。
+
+    名册只决定“谁缺报、属于哪个区”，不含收入；多余的列忽略。
+    与底表解析一样，整份文件先校验，任何一行有问题都整批退回。
+    """
+    text = decode_csv_bytes(raw)
+    if not text.strip():
+        raise CsvValidationError(
+            "名册 CSV 文件为空",
+            ["文件为空：请上传包含 户号,区 两列的名册 CSV"],
+        )
+
+    delimiter = _detect_delimiter(text)
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    try:
+        first_row = next(reader)
+    except StopIteration:
+        raise CsvValidationError("名册 CSV 文件为空", ["文件为空：没有任何内容"])
+
+    header_mapping = _match_header(first_row)
+    mapping: Optional[dict] = None
+    pending_first_data = False
+
+    if header_mapping is not None and "id" in header_mapping and "district" in header_mapping:
+        mapping = header_mapping
+    elif _looks_like_header_row(first_row):
+        # 首行含有可识别的列名，但不是“户号 + 区”：
+        # 例如只有“户号,颜色”或“编号,区,年收入”，报“表头不完整”。
+        raise CsvValidationError(
+            "名册表头不完整",
+            [
+                "名册表头需同时包含“户号”和“区”两个列名。",
+                f"读到的首行：{', '.join(c.strip() for c in first_row)[:200]}",
+            ],
+        )
+
+    if mapping is None:
+        # 无表头：按 户号,区 固定顺序识别；首行就是数据。
+        if (
+            len(first_row) >= 2
+            and str(first_row[0]).strip()
+            and str(first_row[1]).strip()
+        ):
+            mapping = {"id": 0, "district": 1}
+            pending_first_data = True
+        else:
+            raise CsvValidationError(
+                "无法识别名册表头",
+                [
+                    "无法识别表头：需包含“户号”“区”两列（顺序可不同），"
+                    "或使用 户号,区 顺序的无表头文件。",
+                    f"读到的首行：{', '.join(c.strip() for c in first_row)[:200]}",
+                ],
+            )
+
+    records: List[RosterRecord] = []
+    seen: dict = {}
+    issues: List[str] = []
+
+    def handle_row(line_no: int, row: List[str]):
+        if not row or all(not str(c).strip() for c in row):
+            return
+
+        def cell(key: str) -> str:
+            idx = mapping.get(key)
+            if idx is None or idx >= len(row):
+                return ""
+            return str(row[idx]).strip()
+
+        hid = cell("id")
+        district = cell("district")
+
+        row_errors: List[str] = []
+        if not hid:
+            row_errors.append("户号为空")
+        if not district:
+            row_errors.append("区为空")
+        if hid and hid in seen:
+            row_errors.append(
+                f"户号“{hid}”在本名册中重复（首次出现于第 {seen[hid]} 行）"
+            )
+        elif hid:
+            seen[hid] = line_no
+
+        if row_errors:
+            for err in row_errors:
+                issues.append(f"第 {line_no} 行：{err}")
+        else:
+            records.append(RosterRecord(id=hid, district=district))
+
+    if pending_first_data:
+        handle_row(1, first_row)
+
+    for row in reader:
+        handle_row(reader.line_num, row)
+        if len(issues) >= MAX_ISSUES:
+            issues.append(f"错误过多，仅显示前 {MAX_ISSUES} 条……")
+            break
+
+    if not records and not issues:
+        issues.append("名册只有表头，没有任何住户数据行")
+
+    if issues:
+        raise CsvValidationError(
+            f"名册校验未通过（{len(issues)} 个问题），整批退回，未替换名册",
+            issues,
+        )
+
+    return records
+
+
+def roster_to_csv(records: List[RosterRecord]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["户号", "区"])
+    for r in records:
+        writer.writerow([r.id, r.district])
     return buf.getvalue()

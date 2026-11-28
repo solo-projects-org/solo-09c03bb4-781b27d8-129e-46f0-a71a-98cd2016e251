@@ -15,6 +15,12 @@ def create_app(db_path: str | None = None) -> Flask:
     app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
     init_db(path)
 
+    # 兼容“已有底表、无需重导”的旧库：启动时一次性补建估补依据快照。
+    # 这是一次迁移，不发生在下载请求里；此后依据只由导入/勘误在提交事务内更新。
+    from .services import ensure_imputation_ready
+
+    ensure_imputation_ready(path)
+
     from .routes import bp
 
     app.register_blueprint(bp)
@@ -37,6 +43,12 @@ def create_app(db_path: str | None = None) -> Flask:
             return f"{int(value):,}"
         except (TypeError, ValueError):
             return str(value)
+
+    @app.template_filter("status_key")
+    def status_key(value):
+        return {"实报": "actual", "估补": "imputed", "待补采": "pending"}.get(
+            value, "unknown"
+        )
 
     return app
 
