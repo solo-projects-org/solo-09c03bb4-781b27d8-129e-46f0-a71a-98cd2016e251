@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>住户收入差距核算 · 全市基尼的同区/跨区贡献</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <h1>住户收入差距核算台</h1>
+    <p class="subtitle">全市等权基尼系数 · 按户对收入绝对差拆分“同区 / 跨区”两项贡献（同一全市分母）</p>
+  </div>
+</header>
+
+<main class="wrap">
+
+  {% if error %}
+  <div class="alert alert-error" role="alert" id="error-box">
+    <strong>{{ error }}</strong>
+    {% if issues %}
+    <ul class="issue-list">
+      {% for item in issues[:20] %}<li>{{ item }}</li>{% endfor %}
+      {% if issues|length > 20 %}<li>……共 {{ issues|length }} 条</li>{% endif %}
+    </ul>
+    {% endif %}
+    <p class="unchanged-note">底表与结果均保持该批操作前的状态。</p>
+  </div>
+  {% endif %}
+
+  {% if message %}
+  <div class="alert alert-ok" role="status" id="message-box">{{ message }}</div>
+  {% endif %}
+
+  <!-- ===================== 结果卡片 ===================== -->
+  <section class="cards" aria-label="核算结果">
+    <article class="card card-status">
+      <h2>样本状态</h2>
+      {% if stats.status == 'no_data' %}
+        <div class="value empty" id="sample-status" data-status="no_data">无数据</div>
+        <p class="hint">尚未导入任何住户样本，请先导入底表 CSV。</p>
+      {% elif stats.status == 'all_zero' %}
+        <div class="value" id="sample-status" data-status="all_zero">{{ stats.count }} 户</div>
+        <p class="badge-zero">收入全为零：基尼及两项贡献均记 0</p>
+        <p class="hint">覆盖 {{ stats.district_count }} 个区</p>
+      {% else %}
+        <div class="value" id="sample-status" data-status="ok">{{ stats.count }} 户</div>
+        <p class="hint">覆盖 {{ stats.district_count }} 个区 · 总收入 {{ stats.total_income }} 元</p>
+      {% endif %}
+    </article>
+
+    <article class="card card-gini">
+      <h2>全市等权基尼系数</h2>
+      <div class="value metric-value" id="gini-value"
+           data-value="{{ stats_json.gini if stats_json.gini is not none else '' }}">
+        {{ stats_json.gini | fixed6 }}
+      </div>
+      <div class="pct" id="gini-pct">{{ stats_json.gini | pct2 }}</div>
+    </article>
+
+    <article class="card card-same">
+      <h2>同区住户贡献</h2>
+      <div class="value metric-value" id="same-value"
+           data-value="{{ stats_json.same_district_contribution if stats_json.same_district_contribution is not none else '' }}">
+        {{ stats_json.same_district_contribution | fixed6 }}
+      </div>
+      <div class="pct" id="same-pct">{{ stats_json.same_district_contribution | pct2 }}</div>
+    </article>
+
+    <article class="card card-cross">
+      <h2>跨区住户贡献</h2>
+      <div class="value metric-value" id="cross-value"
+           data-value="{{ stats_json.cross_district_contribution if stats_json.cross_district_contribution is not none else '' }}">
+        {{ stats_json.cross_district_contribution | fixed6 }}
+      </div>
+      <div class="pct" id="cross-pct">{{ stats_json.cross_district_contribution | pct2 }}</div>
+    </article>
+  </section>
+
+  <p class="decomp-check" id="decomp-check">
+    {% if stats.has_data %}
+      核对：同区 {{ stats_json.same_district_contribution|fixed6 }}
+      ＋ 跨区 {{ stats_json.cross_district_contribution|fixed6 }}
+      ＝ 全市 {{ stats_json.gini|fixed6 }}
+      <span class="muted">（统一分母 {{ stats_json.denominator if stats_json.denominator else 0 }} = 2 × 户数 × 总收入）</span>
+    {% else %}
+      当前无数据：导入样本后在此显示分解核对。
+    {% endif %}
+  </p>
+
+  <!-- ===================== 上传区 ===================== -->
+  <section class="grid-two">
+    <article class="panel" id="import-panel">
+      <h2><span class="step">1</span>导入住户底表 CSV</h2>
+      <p class="hint">三列 <code>户号,区,年收入</code>；年收入为 0～10,000,000 的整数元；同一份表内户号不得重复。重复导入会整表替换，校验失败则旧表原样保留。</p>
+      <form action="{{ url_for('main.import_route') }}" method="post"
+            enctype="multipart/form-data" id="import-form">
+        <label class="file-label" for="base-file">选择住户 CSV</label>
+        <input type="file" id="base-file" name="file" accept=".csv,text/csv" required>
+        <span class="filename" data-for="base-file">未选择文件</span>
+        <button type="submit" class="btn btn-primary" id="import-submit">导入底表</button>
+      </form>
+      <p class="hint">没有文件可先下载 <a href="{{ url_for('static', filename='samples/demo-base.csv') }}">演示底表（6 户）</a>。</p>
+    </article>
+
+    <article class="panel" id="errata-panel">
+      <h2><span class="step">2</span>上传勘误表 CSV</h2>
+      <p class="hint">与底表同格式，每行是一户更正后的“区 + 年收入”。户号不得重复，且必须是底表已有户。仅改一项时，另一项可照抄原值，也可留空表示不变。整批校验、单事务提交：任一行有问题则整批退回，底表和结果都不变。</p>
+      <form action="{{ url_for('main.errata_route') }}" method="post"
+            enctype="multipart/form-data" id="errata-form">
+        <label class="file-label" for="errata-file">选择勘误 CSV</label>
+        <input type="file" id="errata-file" name="file" accept=".csv,text/csv" required>
+        <span class="filename" data-for="errata-file">未选择文件</span>
+        <button type="submit" class="btn btn-warn" id="errata-submit">上传勘误表</button>
+      </form>
+    </article>
+  </section>
+
+  {% if applied_csv %}
+  <section class="panel" id="applied-panel">
+    <h2>本次生效的勘误批次</h2>
+    <pre class="csv-preview" id="applied-csv">{{ applied_csv }}</pre>
+  </section>
+  {% endif %}
+
+  <!-- ===================== 可试样例 ===================== -->
+  <section class="panel" id="examples-panel">
+    <h2>网页可试的改收入 / 换区样例</h2>
+    <p class="hint">
+      下面的单行勘误按<strong>当前底表真实户号</strong>实时生成，可直接一键试用；
+      {% if demo_preview %}当前库中暂无样本，点击试用会先载入 6 户演示底表，再应用样例。{% else %}点击后即按该批勘误重算。{% endif %}
+      也可下载样例 CSV 后走“上传勘误表”流程。
+    </p>
+    <div class="grid-two">
+      <article class="example-card" id="example-income">
+        <h3>改收入样例</h3>
+        <p class="hint">户号与归区不变，仅把最高收入户的年收入减半（原本为 0 则改为 60,000 元），全市基尼与两项贡献都会变化。</p>
+        <pre class="csv-preview" id="income-example-csv">{{ income_example_csv }}</pre>
+        <form action="{{ url_for('main.example_route') }}" method="post">
+          <input type="hidden" name="kind" value="income">
+          <button type="submit" class="btn btn-primary" id="try-income">直接试用「改收入」样例</button>
+          <a class="btn btn-ghost" href="{{ url_for('main.example_download', kind='income') }}">下载该样例 CSV</a>
+        </form>
+      </article>
+
+      <article class="example-card" id="example-district">
+        <h3>换区样例（仅改归区）</h3>
+        <p class="hint">户号与年收入不变，仅把一户调到对同区/跨区拆分影响最大的区：全市基尼系数不变，同区、跨区两项按新区划重算。</p>
+        <pre class="csv-preview" id="district-example-csv">{{ district_example_csv }}</pre>
+        <form action="{{ url_for('main.example_route') }}" method="post">
+          <input type="hidden" name="kind" value="district">
+          <button type="submit" class="btn btn-warn" id="try-district">直接试用「换区」样例</button>
+          <a class="btn btn-ghost" href="{{ url_for('main.example_download', kind='district') }}">下载该样例 CSV</a>
+        </form>
+      </article>
+    </div>
+  </section>
+
+  <!-- ===================== 分区表 ===================== -->
+  {% if stats.has_data and stats_json.districts %}
+  <section class="panel" id="districts-panel">
+    <h2>分区汇总（区内绝对差贡献）</h2>
+    <div class="table-scroll">
+      <table id="district-table">
+        <thead>
+          <tr>
+            <th>区</th><th>户数</th><th>收入合计（元）</th>
+            <th>区内户对绝对差合计（无序口径）</th><th>对“同区贡献”的贡献</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for d in stats_json.districts %}
+          <tr data-district="{{ d.name }}">
+            <td class="district-name">{{ d.name }}</td>
+            <td class="num">{{ d.count }}</td>
+            <td class="num">{{ d.income_sum }}</td>
+            <td class="num">{{ d.pair_abs_sum }}</td>
+            <td class="num district-contrib" data-value="{{ d.same_district_contribution }}">
+              {{ d.same_district_contribution|fixed6 }}（{{ d.same_district_contribution|pct2 }}）
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+  <!-- ===================== 底表明细 ===================== -->
+  <section class="panel" id="households-panel">
+    <h2>当前底表明细</h2>
+    {% if households_total == 0 %}
+      <p class="empty" id="no-data-banner">无数据</p>
+    {% else %}
+      <p class="hint">
+        共 {{ households_total }} 户{% if households_total > households_shown %}，
+        页面仅预览前 {{ households_shown }} 户（按户号排序）；完整 JSON 见
+        <a href="{{ url_for('main.api_households') }}">/api/households</a>。
+        {% else %}（全部显示）{% endif %}
+      </p>
+      <div class="table-scroll">
+        <table id="household-table">
+          <thead><tr><th>户号</th><th>区</th><th>年收入（元）</th></tr></thead>
+          <tbody>
+          {% for h in households %}
+            <tr data-id="{{ h.id }}">
+              <td class="hh-id">{{ h.id }}</td>
+              <td class="district" data-district="{{ h.district }}">{{ h.district }}</td>
+              <td class="num income" data-income="{{ h.income }}">{{ h.income }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  </section>
+
+  <!-- ===================== 计算口径 ===================== -->
+  <section class="panel" id="method-panel">
+    <h2>计算口径</h2>
+    <div class="formula">
+      <p>设 <b>n</b> 为户数、<b>S = Σx<sub>i</sub></b> 为全市年收入合计。按户等权：</p>
+      <p class="math">G = Σ<sub>i</sub>Σ<sub>j</sub>|x<sub>i</sub>−x<sub>j</sub>| / (2 n S)</p>
+      <p class="math">C<sub>同区</sub> = Σ<sub>i,j 同区</sub>|x<sub>i</sub>−x<sub>j</sub>| / (2 n S)，
+         C<sub>跨区</sub> = 其余户对绝对差 / (2 n S)</p>
+      <p>三项共用同一个全市分母 <b>2 n S</b>，且 <b>C<sub>同区</sub> + C<sub>跨区</sub> = G</b>。
+         若按无序户对 i&lt;j 计算 P，则 G = P/(nS)，分子分母同时减半，数值完全相同。</p>
+      <p>无样本时标为“无数据”；收入全为 0 时 S=0，基尼及两项贡献均记 0。
+         算法用“排序 + 前缀和”精确汇总户对绝对差（O(n log n)），不逐档扫描整份收入分布。</p>
+      <p class="hint">机器可读结果：<a href="{{ url_for('main.api_stats') }}">/api/stats</a>。</p>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer wrap">
+  <span>SQLite 底表 · Flask 服务 · 整批事务，退回/写入失败时底表与结果不变</span>
+</footer>
+
+<script id="stats-json" type="application/json">{{ stats_json | tojson }}</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+services:
+  web:
+    build: .
+    image: gini-survey:latest
+    # 发布到宿主机多个常见 Web 端口（Flask 5000 / 常用 8000 / 8080），
+    # 都转发到容器内 gunicorn 监听的 5000。
+    ports:
+      - "5000:5000"
+      - "8000:5000"
+      - "8080:5000"
+    environment:
+      GINI_DB_PATH: /data/survey.db
+    volumes:
+      # 绑定挂载，底表 SQLite 文件直接落在项目 data/ 下，便于核对与留存。
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 5s
